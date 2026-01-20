@@ -21,31 +21,139 @@ import { Settings } from './Settings';
 
 const MotionListItem = motion(ListItem);
 
-// Helper function to determine group name and category from URL based on user domains
+// Enhanced helper function with smart grouping rules
 const getTabGroupInfo = (url, domains = []) => {
   try {
     const urlObj = new URL(url);
-    
-    // Check if URL matches any user-defined domain pattern
-    for (const domain of domains) {
-      const pattern = domain.pattern.replace(/\*/g, '.*');
-      const regex = new RegExp(`^${pattern}$`);
-      if (regex.test(url)) {
-        return {
-          name: domain.name,
-          category: domain.pattern,
-          color: domain.color || 'blue',
-        };
+    const hostname = urlObj.hostname.replace('www.', '');
+    const pathname = urlObj.pathname;
+    const fullUrl = urlObj.href;
+
+    // Sort domains by priority (lower number = higher priority)
+    const sortedDomains = [...domains].sort((a, b) => (a.priority || 999) - (b.priority || 999));
+
+    // Check each domain's rules in priority order
+    for (const domain of sortedDomains) {
+      const rules = domain.rules || [];
+      
+      // If no rules, use the base pattern (backward compatibility)
+      if (rules.length === 0 && domain.pattern) {
+        const pattern = domain.pattern.replace(/\*/g, '.*');
+        const regex = new RegExp(`^${pattern}$`);
+        if (regex.test(fullUrl)) {
+          return {
+            name: domain.name,
+            category: domain.pattern,
+            color: domain.color || 'blue',
+          };
+        }
+      }
+
+      // Check each rule for this domain
+      for (const rule of rules) {
+        let matches = false;
+        let groupName = rule.name || domain.name;
+
+        switch (rule.type) {
+          case 'subdomain':
+            // Match by subdomain (e.g., docs.example.com -> "Docs")
+            if (rule.subdomain) {
+              const subdomainPattern = rule.subdomain.toLowerCase();
+              const hostParts = hostname.split('.');
+              const subdomain = hostParts[0].toLowerCase();
+              
+              if (subdomain === subdomainPattern || 
+                  (rule.subdomain === '*' && hostParts.length > 2)) {
+                matches = true;
+                // Extract subdomain name for group
+                if (rule.subdomain === '*') {
+                  groupName = hostParts[0].charAt(0).toUpperCase() + hostParts[0].slice(1);
+                }
+              }
+            }
+            break;
+
+          case 'path':
+            // Match by path pattern (e.g., /docs/* -> "Documentation")
+            if (rule.pathPattern) {
+              const pathPattern = rule.pathPattern.replace(/\*/g, '.*');
+              const regex = new RegExp(`^${pathPattern}$`);
+              if (regex.test(pathname)) {
+                matches = true;
+              }
+            }
+            break;
+
+          case 'regex':
+            // Match by regex pattern
+            if (rule.regexPattern) {
+              try {
+                const regex = new RegExp(rule.regexPattern, rule.regexFlags || 'i');
+                if (regex.test(fullUrl)) {
+                  matches = true;
+                  // Extract capture groups if available
+                  const match = fullUrl.match(regex);
+                  if (match && match[1] && rule.useCaptureGroup) {
+                    groupName = match[1];
+                  }
+                }
+              } catch (e) {
+                console.error('Invalid regex pattern:', rule.regexPattern, e);
+              }
+            }
+            break;
+
+          case 'hostname':
+            // Match by hostname pattern (default behavior)
+            if (rule.hostnamePattern) {
+              const pattern = rule.hostnamePattern.replace(/\*/g, '.*');
+              const regex = new RegExp(`^${pattern}$`);
+              if (regex.test(hostname)) {
+                matches = true;
+              }
+            }
+            break;
+
+          case 'full':
+            // Match full URL pattern (default behavior)
+            if (rule.urlPattern) {
+              const pattern = rule.urlPattern.replace(/\*/g, '.*');
+              const regex = new RegExp(`^${pattern}$`);
+              if (regex.test(fullUrl)) {
+                matches = true;
+              }
+            }
+            break;
+
+          default:
+            // Fallback to full URL pattern matching
+            if (rule.pattern) {
+              const pattern = rule.pattern.replace(/\*/g, '.*');
+              const regex = new RegExp(`^${pattern}$`);
+              if (regex.test(fullUrl)) {
+                matches = true;
+              }
+            }
+        }
+
+        // If rule matches, return the group info
+        if (matches) {
+          return {
+            name: groupName,
+            category: rule.category || domain.pattern || rule.pattern || 'default',
+            color: rule.color || domain.color || 'blue',
+          };
+        }
       }
     }
-    
+
     // Fallback: extract domain name
-    const hostname = urlObj.hostname.replace('www.', '');
     const domainName = hostname.split('.')[0];
     const name = domainName.charAt(0).toUpperCase() + domainName.slice(1);
-    
+
     return { name, category: hostname, color: 'gray' };
-  } catch {
+  } catch (error) {
+    console.error('Error in getTabGroupInfo:', error);
     return { name: 'Other', category: 'other', color: 'gray' };
   }
 };
@@ -73,10 +181,37 @@ function App() {
       if (result.domains && result.domains.length > 0) {
         setDomains(result.domains);
       } else {
-        // Default domains
+        // Default domains with smart rules
         const defaults = [
-          { pattern: 'https://developer.chrome.com/*', name: 'Chrome Docs', color: 'blue' },
-          { pattern: 'https://cursor.com/*', name: 'Cursor', color: 'green' },
+          {
+            pattern: 'https://developer.chrome.com/*',
+            name: 'Chrome Docs',
+            color: 'blue',
+            priority: 1,
+            rules: [
+              {
+                type: 'path',
+                pathPattern: '/docs/webstore/*',
+                name: 'Chrome Web Store',
+                category: 'webstore',
+                color: 'purple',
+              },
+              {
+                type: 'path',
+                pathPattern: '/docs/extensions/*',
+                name: 'Chrome Extensions',
+                category: 'extensions',
+                color: 'blue',
+              },
+            ],
+          },
+          {
+            pattern: 'https://cursor.com/*',
+            name: 'Cursor',
+            color: 'green',
+            priority: 2,
+            rules: [],
+          },
         ];
         setDomains(defaults);
         await chrome.storage.sync.set({ domains: defaults });
@@ -94,7 +229,29 @@ function App() {
 
     setLoading(true);
     try {
-      const patterns = domains.map(d => d.pattern);
+      // Collect all patterns from domains and rules
+      const patterns = [];
+      domains.forEach(domain => {
+        if (domain.pattern) {
+          patterns.push(domain.pattern);
+        }
+        if (domain.rules) {
+          domain.rules.forEach(rule => {
+            if (rule.urlPattern) patterns.push(rule.urlPattern);
+            if (rule.hostnamePattern) {
+              // Convert hostname pattern to URL pattern
+              const protocol = domain.pattern?.split('://')[0] || 'https';
+              patterns.push(`${protocol}://${rule.hostnamePattern}`);
+            }
+          });
+        }
+      });
+
+      if (patterns.length === 0) {
+        setLoading(false);
+        return;
+      }
+
       const tabsData = await chrome.tabs.query({
         url: patterns,
       });
